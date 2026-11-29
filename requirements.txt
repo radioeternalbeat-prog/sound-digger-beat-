@@ -1,0 +1,12 @@
+fastapi==0.115.0
+uvicorn==0.30.6
+python-multipart==0.0.12
+psycopg2-binary==2.9.9
+pgvector==0.3.5
+yt-dlp==2024.10.22
+librosa==0.10.2.post1
+soundfile==0.12.1
+numpy==1.26.4
+transformers==4.45.2
+python-dotenv==1.0.1
+pydantic==2.9.2
