@@ -1,0 +1,360 @@
+import os
+import tempfile
+from typing import Optional
+import librosa
+import yt_dlp
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from pgvector.psycopg2 import register_vector
+from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from dotenv import load_dotenv
+from audio_analyzer import download_and_analyze_youtube, extract_features_from_array
+
+load_dotenv()
+
+app = FastAPI(title="SOUND DIGGER BEAT // SDB Audio Telemetry API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def get_db():
+    conn = psycopg2.connect(os.getenv("DATABASE_URL"), cursor_factory=RealDictCursor)
+    register_vector(conn)
+    return conn
+
+
+def get_compatible_camelot_keys(key: str) -> list[str]:
+    if not key or len(key) < 2:
+        return [key]
+    try:
+        num = int(key[:-1])
+        letter = key[-1].upper()
+        prev_num = 12 if num == 1 else num - 1
+        next_num = 1 if num == 12 else num + 1
+        opposite_letter = "B" if letter == "A" else "A"
+        return [
+            f"{num}{letter}",
+            f"{prev_num}{letter}",
+            f"{next_num}{letter}",
+            f"{num}{opposite_letter}",
+        ]
+    except ValueError:
+        return [key]
+
+
+class SearchRequest(BaseModel):
+    youtube_url: str
+    limit: int = 24
+    bpm_tolerance: Optional[float] = None
+    match_key: bool = False
+
+
+class LibraryAction(BaseModel):
+    track_id: str
+    list_type: str
+    notes: Optional[str] = None
+
+
+class BatchIndexRequest(BaseModel):
+    playlist_url: str
+    max_tracks: int = 30
+
+
+def run_background_indexing(playlist_url: str, max_tracks: int):
+    from indexer import index_playlist_or_channel
+    index_playlist_or_channel(playlist_url, max_tracks=max_tracks)
+
+
+@app.get("/api/stats")
+def get_catalog_stats():
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) AS total_tracks FROM tracks")
+    tracks_count = cur.fetchone()["total_tracks"]
+    cur.execute("SELECT COUNT(*) AS total_sets FROM dj_sets")
+    sets_count = cur.fetchone()["total_sets"]
+    cur.close()
+    conn.close()
+    return {"tracks_indexed": tracks_count, "sets_analyzed": sets_count}
+
+
+@app.post("/api/index-playlist")
+def trigger_playlist_index(req: BatchIndexRequest, background_tasks: BackgroundTasks):
+    background_tasks.add_task(run_background_indexing, req.playlist_url, req.max_tracks)
+    return {
+        "status": "indexing_started",
+        "message": f"Indexando hasta {req.max_tracks} tracks en segundo plano."
+    }
+
+
+@app.post("/api/dig")
+def dig_similar_tracks(req: SearchRequest):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        track_data = download_and_analyze_youtube(req.youtube_url)
+
+        cur.execute(
+            """
+            INSERT INTO tracks (
+                youtube_id, title, channel_name, duration_sec,
+                bpm, musical_key, energy_score, thumbnail_url, embedding
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (youtube_id) DO UPDATE SET title = EXCLUDED.title
+            RETURNING id, youtube_id, title, channel_name, bpm, musical_key, energy_score, thumbnail_url
+            """,
+            (
+                track_data["youtube_id"],
+                track_data["title"],
+                track_data["channel_name"],
+                track_data["duration_sec"],
+                track_data["bpm"],
+                track_data["musical_key"],
+                track_data["energy_score"],
+                track_data["thumbnail_url"],
+                track_data["embedding"],
+            ),
+        )
+        seed_track = cur.fetchone()
+        conn.commit()
+
+        filters = ["youtube_id != %s"]
+        params = [track_data["embedding"], track_data["youtube_id"]]
+
+        if req.bpm_tolerance is not None:
+            filters.append("bpm BETWEEN %s AND %s")
+            params.extend([
+                track_data["bpm"] - req.bpm_tolerance,
+                track_data["bpm"] + req.bpm_tolerance,
+            ])
+
+        if req.match_key:
+            compatible_keys = get_compatible_camelot_keys(track_data["musical_key"])
+            filters.append("musical_key = ANY(%s)")
+            params.append(compatible_keys)
+
+        params.extend([track_data["embedding"], req.limit])
+        where_clause = " AND ".join(filters)
+
+        query = f"""
+            SELECT
+                id, youtube_id, title, channel_name, duration_sec,
+                bpm, musical_key, energy_score, thumbnail_url,
+                ROUND((1 - (embedding <=> %s::vector))::numeric * 100, 1) AS similarity_pct
+            FROM tracks
+            WHERE {where_clause}
+            ORDER BY embedding <=> %s::vector
+            LIMIT %s
+        """
+        cur.execute(query, params)
+        results = cur.fetchall()
+        return {"seed": seed_track, "results": results}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/api/dig-audio")
+async def dig_from_uploaded_audio(
+    file: UploadFile = File(...),
+    bpm_tolerance: Optional[float] = 5.0,
+    match_key: bool = False,
+    limit: int = 24
+):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_path = os.path.join(tmpdir, file.filename or "sample.wav")
+            content = await file.read()
+            with open(temp_path, "wb") as f:
+                f.write(content)
+
+            y, sr = librosa.load(temp_path, sr=22050, duration=45, mono=True)
+            feats = extract_features_from_array(y, sr)
+
+            filters = ["1=1"]
+            params = [feats["embedding"]]
+
+            if bpm_tolerance is not None:
+                filters.append("bpm BETWEEN %s AND %s")
+                params.extend([feats["bpm"] - bpm_tolerance, feats["bpm"] + bpm_tolerance])
+
+            if match_key:
+                compatible_keys = get_compatible_camelot_keys(feats["musical_key"])
+                filters.append("musical_key = ANY(%s)")
+                params.append(compatible_keys)
+
+            params.extend([feats["embedding"], limit])
+            where_clause = " AND ".join(filters)
+
+            query = f"""
+                SELECT
+                    id, youtube_id, title, channel_name, duration_sec,
+                    bpm, musical_key, energy_score, thumbnail_url,
+                    ROUND((1 - (embedding <=> %s::vector))::numeric * 100, 1) AS similarity_pct
+                FROM tracks
+                WHERE {where_clause}
+                ORDER BY embedding <=> %s::vector
+                LIMIT %s
+            """
+            cur.execute(query, params)
+            results = cur.fetchall()
+
+            return {
+                "seed": {
+                    "id": "local-audio",
+                    "youtube_id": "",
+                    "title": f"Audio Capture: {file.filename}",
+                    "channel_name": "Local / Mic Input",
+                    "bpm": feats["bpm"],
+                    "musical_key": feats["musical_key"],
+                    "energy_score": feats["energy_score"],
+                    "thumbnail_url": "https://placehold.co/400x225/14171D/FF8000?text=AUDIO+CAPTURE"
+                },
+                "results": results,
+            }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/api/analyze-set")
+def analyze_dj_set(youtube_url: str, segment_sec: int = 180):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_template = os.path.join(tmpdir, "%(id)s.%(ext)s")
+            ydl_opts = {
+                "format": "bestaudio/best",
+                "outtmpl": out_template,
+                "quiet": True,
+                "postprocessors": [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "wav",
+                    "preferredquality": "96",
+                }],
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(youtube_url, download=True)
+                video_id = info["id"]
+                wav_path = os.path.join(tmpdir, f"{video_id}.wav")
+                duration = int(info.get("duration", 0))
+
+                cur.execute(
+                    """
+                    INSERT INTO dj_sets (youtube_id, title, channel_name, duration_sec)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (youtube_id) DO UPDATE SET title = EXCLUDED.title
+                    RETURNING id
+                    """,
+                    (video_id, info.get("title"), info.get("uploader"), duration),
+                )
+                set_id = cur.fetchone()["id"]
+                cur.execute("DELETE FROM set_segments WHERE set_id = %s", (set_id,))
+
+                segments_output = []
+                for start in range(0, duration, segment_sec):
+                    end = min(start + segment_sec, duration)
+                    if (end - start) < 30:
+                        break
+
+                    mid_offset = start + ((end - start) // 4)
+                    y, sr = librosa.load(wav_path, sr=22050, offset=mid_offset, duration=45, mono=True)
+                    feats = extract_features_from_array(y, sr)
+
+                    cur.execute(
+                        """
+                        INSERT INTO set_segments (set_id, start_sec, end_sec, bpm, musical_key, embedding)
+                        VALUES (%s, %s, %s, %s, %s, %s)
+                        """,
+                        (set_id, start, end, feats["bpm"], feats["musical_key"], feats["embedding"]),
+                    )
+
+                    cur.execute(
+                        """
+                        SELECT id, youtube_id, title, bpm, musical_key, thumbnail_url,
+                               ROUND((1 - (embedding <=> %s::vector))::numeric * 100, 1) AS similarity_pct
+                        FROM tracks
+                        ORDER BY embedding <=> %s::vector
+                        LIMIT 3
+                        """,
+                        (feats["embedding"], feats["embedding"]),
+                    )
+                    matches = cur.fetchall()
+
+                    segments_output.append({
+                        "start_sec": start,
+                        "end_sec": end,
+                        "bpm": feats["bpm"],
+                        "musical_key": feats["musical_key"],
+                        "top_matches": matches,
+                    })
+
+                conn.commit()
+                return {
+                    "set_id": set_id,
+                    "youtube_id": video_id,
+                    "title": info.get("title"),
+                    "segments": segments_output,
+                }
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
+@app.post("/api/library")
+def save_to_library(action: LibraryAction):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO user_library (track_id, list_type, notes)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (track_id, list_type) DO UPDATE SET notes = EXCLUDED.notes
+        RETURNING id
+        """,
+        (action.track_id, action.list_type, action.notes),
+    )
+    conn.commit()
+    cur.close()
+    conn.close()
+    return {"status": "saved"}
+
+
+@app.get("/api/library/{list_type}")
+def get_library(list_type: str):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT t.id, t.youtube_id, t.title, t.channel_name, t.bpm,
+               t.musical_key, t.thumbnail_url, ul.notes, ul.created_at
+        FROM user_library ul
+        JOIN tracks t ON t.id = ul.track_id
+        WHERE ul.list_type = %s
+        ORDER BY ul.created_at DESC
+        """,
+        (list_type,),
+    )
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+    return rows
