@@ -24,6 +24,11 @@ app.add_middleware(
 )
 
 
+@app.get("/")
+def healthcheck():
+    return {"status": "online", "service": "SOUND DIGGER BEAT // SDB Audio Telemetry API"}
+
+
 def get_db():
     conn = psycopg2.connect(os.getenv("DATABASE_URL"), cursor_factory=RealDictCursor)
     register_vector(conn)
@@ -31,6 +36,7 @@ def get_db():
 
 
 def get_compatible_camelot_keys(key: str) -> list[str]:
+    """Devuelve las 4 claves armónicamente compatibles en la Rueda Camelot."""
     if not key or len(key) < 2:
         return [key]
     try:
@@ -156,7 +162,27 @@ def dig_similar_tracks(req: SearchRequest):
         """
         cur.execute(query, params)
         results = cur.fetchall()
-        return {"seed": seed_track, "results": results}
+        fallback_used = False
+
+        if len(results) == 0:
+            cur.execute(
+                """
+                SELECT
+                    id, youtube_id, title, channel_name, duration_sec,
+                    bpm, musical_key, energy_score, thumbnail_url,
+                    ROUND((1 - (embedding <=> %s::vector))::numeric * 100, 1) AS similarity_pct
+                FROM tracks
+                WHERE youtube_id != %s
+                ORDER BY embedding <=> %s::vector
+                LIMIT %s
+                """,
+                (track_data["embedding"], track_data["youtube_id"], track_data["embedding"], req.limit),
+            )
+            results = cur.fetchall()
+            if len(results) > 0:
+                fallback_used = True
+
+        return {"seed": seed_track, "results": results, "fallback_used": fallback_used}
     except Exception as e:
         conn.rollback()
         raise HTTPException(status_code=400, detail=str(e))
@@ -211,6 +237,24 @@ async def dig_from_uploaded_audio(
             """
             cur.execute(query, params)
             results = cur.fetchall()
+            fallback_used = False
+
+            if len(results) == 0:
+                cur.execute(
+                    """
+                    SELECT
+                        id, youtube_id, title, channel_name, duration_sec,
+                        bpm, musical_key, energy_score, thumbnail_url,
+                        ROUND((1 - (embedding <=> %s::vector))::numeric * 100, 1) AS similarity_pct
+                    FROM tracks
+                    ORDER BY embedding <=> %s::vector
+                    LIMIT %s
+                    """,
+                    (feats["embedding"], feats["embedding"], limit),
+                )
+                results = cur.fetchall()
+                if len(results) > 0:
+                    fallback_used = True
 
             return {
                 "seed": {
@@ -224,6 +268,7 @@ async def dig_from_uploaded_audio(
                     "thumbnail_url": "https://placehold.co/400x225/14171D/FF8000?text=AUDIO+CAPTURE"
                 },
                 "results": results,
+                "fallback_used": fallback_used,
             }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
