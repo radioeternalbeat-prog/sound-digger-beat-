@@ -1,3 +1,4 @@
+import gc
 import os
 import tempfile
 import numpy as np
@@ -7,10 +8,21 @@ import yt_dlp
 from transformers import ClapModel, ClapProcessor
 
 MODEL_NAME = "laion/clap-htsat-unfused"
-processor = ClapProcessor.from_pretrained(MODEL_NAME)
-model = ClapModel.from_pretrained(MODEL_NAME)
-model.eval()
+_processor = None
+_model = None
 
+
+def get_clap_model():
+    """Carga el modelo LAION-CLAP bajo demanda para evitar picos de RAM al iniciar el servidor."""
+    global _processor, _model
+    if _processor is None or _model is None:
+        _processor = ClapProcessor.from_pretrained(MODEL_NAME)
+        _model = ClapModel.from_pretrained(MODEL_NAME, low_cpu_mem_usage=True)
+        _model.eval()
+    return _processor, _model
+
+
+# Mapeo de tonalidad a rueda Camelot para mezclas armónicas DJ
 CAMELOT_MAP = {
     ('C', 'major'): '8B',  ('A', 'minor'): '8A',
     ('G', 'major'): '9B',  ('E', 'minor'): '9A',
@@ -41,6 +53,7 @@ def estimate_camelot_key(y: np.ndarray, sr: int) -> str:
 
 
 def extract_features_from_array(y: np.ndarray, sr: int) -> dict:
+    # 1. Cálculo y normalización de BPM para música electrónica
     tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
     bpm = float(np.atleast_1d(tempo)[0])
     if bpm < 85:
@@ -48,10 +61,13 @@ def extract_features_from_array(y: np.ndarray, sr: int) -> dict:
     elif bpm > 165:
         bpm /= 2
 
+    # 2. Clave Camelot y Energía RMS
     camelot_key = estimate_camelot_key(y, sr)
     rms = float(np.mean(librosa.feature.rms(y=y)))
     energy = min(round(rms * 5.0, 3), 1.0)
 
+    # 3. Embedding acústico CLAP (requiere 48kHz)
+    processor, model = get_clap_model()
     y_48k = librosa.resample(y, orig_sr=sr, target_sr=48000) if sr != 48000 else y
     inputs = processor(audios=y_48k, sampling_rate=48000, return_tensors="pt")
     with torch.no_grad():
@@ -59,6 +75,10 @@ def extract_features_from_array(y: np.ndarray, sr: int) -> dict:
         audio_embed = audio_embed / audio_embed.norm(p=2, dim=-1, keepdim=True)
 
     vector = audio_embed.squeeze().cpu().numpy().tolist()
+
+    # Liberar tensores y arrays temporales de memoria
+    del y_48k, inputs, audio_embed
+    gc.collect()
 
     return {
         "bpm": round(bpm, 2),
@@ -69,6 +89,10 @@ def extract_features_from_array(y: np.ndarray, sr: int) -> dict:
 
 
 def download_and_analyze_youtube(url: str, sample_offset: int = 45, sample_duration: int = 45) -> dict:
+    """
+    Descarga audio temporalmente (soporta URLs directas o consultas 'ytsearch1:...'),
+    extrae la huella matemática del sonido y borra el archivo al instante.
+    """
     with tempfile.TemporaryDirectory() as tmpdir:
         out_template = os.path.join(tmpdir, "%(id)s.%(ext)s")
         ydl_opts = {
@@ -97,6 +121,8 @@ def download_and_analyze_youtube(url: str, sample_offset: int = 45, sample_durat
 
             y, sr = librosa.load(wav_path, sr=22050, offset=offset, duration=sample_duration, mono=True)
             features = extract_features_from_array(y, sr)
+            del y
+            gc.collect()
 
             return {
                 "youtube_id": video_id,
