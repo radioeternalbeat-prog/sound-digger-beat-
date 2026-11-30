@@ -50,26 +50,22 @@ def get_clap_model():
 
 
 def _extract_spectral_512_embedding(y: np.ndarray, sr: int) -> list[float]:
-    """
-    Huella acústica determinista de 512 dimensiones (timbre, groove percussivo, brillo, armonía)
-    usando Mel-Spectrogram + MFCC + Spectral Contrast + Chroma, consumiendo <150 MB RAM.
-    """
     mel = librosa.feature.melspectrogram(y=y, sr=sr, n_mels=128)
     mel_db = librosa.power_to_db(mel, ref=np.max)
-    mel_mean = np.mean(mel_db, axis=1)   # 128
-    mel_std = np.std(mel_db, axis=1)     # 128
+    mel_mean = np.mean(mel_db, axis=1)
+    mel_std = np.std(mel_db, axis=1)
 
     mfcc = librosa.feature.mfcc(S=mel_db, n_mfcc=64)
-    mfcc_mean = np.mean(mfcc, axis=1)    # 64
-    mfcc_delta = np.mean(librosa.feature.delta(mfcc), axis=1)  # 64
+    mfcc_mean = np.mean(mfcc, axis=1)
+    mfcc_delta = np.mean(librosa.feature.delta(mfcc), axis=1)
 
-    contrast = librosa.feature.spectral_contrast(y=y, sr=sr, n_bands=6)  # 7 bands
-    contrast_stats = np.concatenate([np.mean(contrast, axis=1), np.std(contrast, axis=1)])  # 14
+    contrast = librosa.feature.spectral_contrast(y=y, sr=sr, n_bands=6)
+    contrast_stats = np.concatenate([np.mean(contrast, axis=1), np.std(contrast, axis=1)])
 
-    chroma = librosa.feature.chroma_cqt(y=y, sr=sr)  # 12
-    chroma_stats = np.concatenate([np.mean(chroma, axis=1), np.std(chroma, axis=1)])  # 24
+    chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
+    chroma_stats = np.concatenate([np.mean(chroma, axis=1), np.std(chroma, axis=1)])
 
-    mel_p90 = np.percentile(mel_db, 90, axis=1)[:90]  # 90 -> Total = 512
+    mel_p90 = np.percentile(mel_db, 90, axis=1)[:90]
 
     vec = np.concatenate([mel_mean, mel_std, mfcc_mean, mfcc_delta, contrast_stats, chroma_stats, mel_p90]).astype(np.float32)
     norm = np.linalg.norm(vec)
@@ -83,130 +79,4 @@ CAMELOT_MAP = {
     ('G', 'major'): '9B',  ('E', 'minor'): '9A',
     ('D', 'major'): '10B', ('B', 'minor'): '10A',
     ('A', 'major'): '11B', ('F#', 'minor'): '11A',
-    ('E', 'major'): '12B', ('C#', 'minor'): '12A',
-    ('B', 'major'): '1B',  ('G#', 'minor'): '1A',
-    ('F#', 'major'): '2B', ('D#', 'minor'): '2A',
-    ('C#', 'major'): '3B', ('A#', 'minor'): '3A',
-    ('G#', 'major'): '4B', ('F', 'minor'): '4A',
-    ('D#', 'major'): '5B', ('C', 'minor'): '5A',
-    ('A#', 'major'): '6B', ('G', 'minor'): '6A',
-    ('F', 'major'): '7B',  ('D', 'minor'): '7A',
-}
-NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
-
-
-def estimate_camelot_key(y: np.ndarray, sr: int) -> str:
-    chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
-    chroma_vals = np.sum(chroma, axis=1)
-    root_idx = int(np.argmax(chroma_vals))
-    root_note = NOTES[root_idx]
-
-    minor_third = chroma_vals[(root_idx + 3) % 12]
-    major_third = chroma_vals[(root_idx + 4) % 12]
-    mode = 'minor' if minor_third > major_third else 'major'
-    return CAMELOT_MAP.get((root_note, mode), '8A')
-
-
-def extract_features_from_array(y: np.ndarray, sr: int) -> dict:
-    tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
-    bpm = float(np.atleast_1d(tempo)[0])
-    if bpm <= 0:
-        bpm = 125.0
-    elif bpm < 85:
-        bpm *= 2
-    elif bpm > 165:
-        bpm /= 2
-
-    camelot_key = estimate_camelot_key(y, sr)
-    rms = float(np.mean(librosa.feature.rms(y=y)))
-    energy = min(round(rms * 5.0, 3), 1.0)
-
-    processor, model = get_clap_model()
-    if processor is not None and model is not None:
-        y_48k = librosa.resample(y, orig_sr=sr, target_sr=48000) if sr != 48000 else y
-        inputs = processor(audios=y_48k, sampling_rate=48000, return_tensors="pt")
-        with torch.no_grad():
-            audio_embed = model.get_audio_features(**inputs)
-            audio_embed = audio_embed / audio_embed.norm(p=2, dim=-1, keepdim=True)
-        vector = audio_embed.squeeze().cpu().numpy().tolist()
-        del y_48k, inputs, audio_embed
-    else:
-        vector = _extract_spectral_512_embedding(y, sr)
-
-    gc.collect()
-
-    return {
-        "bpm": round(bpm, 2),
-        "musical_key": camelot_key,
-        "energy_score": energy,
-        "embedding": vector,
-    }
-
-
-def _build_ydl_opts(out_template: str | None = None, extract_flat: bool = False, playlist_end: int | None = None) -> dict:
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "geo_bypass": True,
-        "nocheckcertificate": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "web_creator", "ios"],
-            }
-        },
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
-        },
-    }
-    if extract_flat:
-        opts["extract_flat"] = True
-        if playlist_end:
-            opts["playlistend"] = playlist_end
-    else:
-        opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
-        opts["noplaylist"] = True
-        if out_template:
-            opts["outtmpl"] = out_template
-        opts["postprocessors"] = [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "wav",
-            "preferredquality": "128",
-        }]
-    return opts
-
-
-def download_and_analyze_youtube(url: str, sample_offset: int = 45, sample_duration: int = 45) -> dict:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        out_template = os.path.join(tmpdir, "%(id)s.%(ext)s")
-        ydl_opts = _build_ydl_opts(out_template=out_template)
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
-
-            video_id = info["id"]
-            wav_path = os.path.join(tmpdir, f"{video_id}.wav")
-
-            if not os.path.exists(wav_path):
-                files = [f for f in os.listdir(tmpdir) if f.endswith(".wav")]
-                if not files:
-                    raise RuntimeError("No se pudo extraer el flujo de audio WAV desde YouTube.")
-                wav_path = os.path.join(tmpdir, files[0])
-
-            duration = int(info.get("duration") or 0)
-            offset = sample_offset if duration > (sample_offset + sample_duration) else 0
-
-            y, sr = librosa.load(wav_path, sr=22050, offset=offset, duration=sample_duration, mono=True)
-            features = extract_features_from_array(y, sr)
-            del y
-            gc.collect()
-
-            return {
-                "youtube_id": video_id,
-                "title": info.get("title", "Sin título"),
-                "channel_name": info.get("uploader", "Desconocido"),
-                "duration_sec": duration,
-                "thumbnail_url": info.get("thumbnail") or f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
-                **features,
-            }
+    ('E', 'major'): '12B
