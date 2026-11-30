@@ -30,13 +30,18 @@ def healthcheck():
 
 
 def get_db():
-    conn = psycopg2.connect(os.getenv("DATABASE_URL"), cursor_factory=RealDictCursor)
+    db_url = os.getenv("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("Falta la variable de entorno DATABASE_URL en Railway.")
+    if "sslmode=" not in db_url:
+        sep = "&" if "?" in db_url else "?"
+        db_url = f"{db_url}{sep}sslmode=require"
+    conn = psycopg2.connect(db_url, cursor_factory=RealDictCursor)
     register_vector(conn)
     return conn
 
 
 def get_compatible_camelot_keys(key: str) -> list[str]:
-    """Devuelve las 4 claves armónicamente compatibles en la Rueda Camelot."""
     if not key or len(key) < 2:
         return [key]
     try:
@@ -80,6 +85,7 @@ def run_background_indexing(playlist_url: str, max_tracks: int):
 
 @app.get("/api/stats")
 def get_catalog_stats():
+    from indexer import INDEXER_STATUS
     conn = get_db()
     cur = conn.cursor()
     cur.execute("SELECT COUNT(*) AS total_tracks FROM tracks")
@@ -88,7 +94,11 @@ def get_catalog_stats():
     sets_count = cur.fetchone()["total_sets"]
     cur.close()
     conn.close()
-    return {"tracks_indexed": tracks_count, "sets_analyzed": sets_count}
+    return {
+        "tracks_indexed": tracks_count,
+        "sets_analyzed": sets_count,
+        "indexer": INDEXER_STATUS,
+    }
 
 
 @app.post("/api/index-playlist")
