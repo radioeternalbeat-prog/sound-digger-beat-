@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
-from audio_analyzer import download_and_analyze_youtube, extract_features_from_array
+from audio_analyzer import download_and_analyze_youtube, extract_features_from_array, _build_ydl_opts
 
 load_dotenv()
 
@@ -42,6 +42,7 @@ def get_db():
 
 
 def get_compatible_camelot_keys(key: str) -> list[str]:
+    """Devuelve las 4 claves armónicamente compatibles en la Rueda Camelot."""
     if not key or len(key) < 2:
         return [key]
     try:
@@ -288,27 +289,35 @@ async def dig_from_uploaded_audio(
 
 
 @app.post("/api/analyze-set")
-def analyze_dj_set(youtube_url: str, segment_sec: int = 180):
+def analyze_dj_set(youtube_url: str, segment_sec: int = 180, max_segments: int = 12):
     conn = get_db()
     cur = conn.cursor()
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             out_template = os.path.join(tmpdir, "%(id)s.%(ext)s")
-            ydl_opts = {
-                "format": "bestaudio/best",
-                "outtmpl": out_template,
-                "quiet": True,
-                "postprocessors": [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "wav",
-                    "preferredquality": "96",
-                }],
-            }
+            ydl_opts = _build_ydl_opts(out_template=out_template)
+            ydl_opts["postprocessors"] = [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "wav",
+                "preferredquality": "96",
+            }]
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(youtube_url, download=True)
+                if "entries" in info and info["entries"]:
+                    info = info["entries"][0]
                 video_id = info["id"]
                 wav_path = os.path.join(tmpdir, f"{video_id}.wav")
-                duration = int(info.get("duration", 0))
+                if not os.path.exists(wav_path):
+                    files = [f for f in os.listdir(tmpdir) if f.endswith(".wav")]
+                    if not files:
+                        raise RuntimeError("No se pudo extraer el audio WAV del DJ Set.")
+                    wav_path = os.path.join(tmpdir, files[0])
+                duration = int(info.get("duration") or 0)
+
+                effective_step = max(
+                    segment_sec,
+                    (duration // max_segments) if duration > (segment_sec * max_segments) else segment_sec
+                )
 
                 cur.execute(
                     """
@@ -323,14 +332,17 @@ def analyze_dj_set(youtube_url: str, segment_sec: int = 180):
                 cur.execute("DELETE FROM set_segments WHERE set_id = %s", (set_id,))
 
                 segments_output = []
-                for start in range(0, duration, segment_sec):
-                    end = min(start + segment_sec, duration)
+                for start in range(0, duration, effective_step):
+                    if len(segments_output) >= max_segments:
+                        break
+                    end = min(start + effective_step, duration)
                     if (end - start) < 30:
                         break
 
                     mid_offset = start + ((end - start) // 4)
-                    y, sr = librosa.load(wav_path, sr=22050, offset=mid_offset, duration=45, mono=True)
+                    y, sr = librosa.load(wav_path, sr=22050, offset=mid_offset, duration=35, mono=True)
                     feats = extract_features_from_array(y, sr)
+                    del y
 
                     cur.execute(
                         """
@@ -342,13 +354,14 @@ def analyze_dj_set(youtube_url: str, segment_sec: int = 180):
 
                     cur.execute(
                         """
-                        SELECT id, youtube_id, title, bpm, musical_key, thumbnail_url,
+                        SELECT id, youtube_id, title, channel_name, bpm, musical_key, thumbnail_url,
                                ROUND((1 - (embedding <=> %s::vector))::numeric * 100, 1) AS similarity_pct
                         FROM tracks
+                        WHERE youtube_id != %s
                         ORDER BY embedding <=> %s::vector
                         LIMIT 3
                         """,
-                        (feats["embedding"], feats["embedding"]),
+                        (feats["embedding"], video_id, feats["embedding"]),
                     )
                     matches = cur.fetchall()
 
