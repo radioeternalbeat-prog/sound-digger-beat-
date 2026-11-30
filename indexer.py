@@ -1,3 +1,6 @@
+from urllib.parse import urlparse, parse_qs
+import urllib.request
+import xml.etree.ElementTree as ET
 import os
 import sys
 import yt_dlp
@@ -29,15 +32,62 @@ def get_db_connection():
     return conn
 
 
+def _fetch_entries_from_playlist_feed(playlist_id: str, max_tracks: int) -> list[dict]:
+    """Lee los videos de una playlist pública vía el feed Atom XML oficial de YouTube (evita bloqueo [youtube:tab])."""
+    feed_url = f"https://www.youtube.com/feeds/videos.xml?playlist_id={playlist_id}"
+    req = urllib.request.Request(feed_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        xml_data = resp.read()
+    root = ET.fromstring(xml_data)
+    ns = {
+        "atom": "http://www.w3.org/2005/Atom",
+        "yt": "http://www.youtube.com/xml/schemas/2015",
+    }
+    entries = []
+    for entry in root.findall("atom:entry", ns)[:max_tracks]:
+        vid_el = entry.find("yt:videoId", ns)
+        title_el = entry.find("atom:title", ns)
+        if vid_el is not None and vid_el.text:
+            entries.append({
+                "id": vid_el.text.strip(),
+                "title": title_el.text.strip() if (title_el is not None and title_el.text) else vid_el.text.strip(),
+            })
+    return entries
+
+
+def _normalize_playlist_url(url: str) -> tuple[str, str | None]:
+    """Devuelve (url_limpia, playlist_id_si_existe)."""
+    parsed = urlparse(url.strip())
+    qs = parse_qs(parsed.query)
+    if "list" in qs and qs["list"]:
+        list_id = qs["list"][0]
+        if not list_id.startswith("RD"):
+            return f"https://www.youtube.com/playlist?list={list_id}", list_id
+    return url.strip(), None
+
+
 def index_playlist_or_channel(playlist_url: str, max_tracks: int = 30):
     INDEXER_STATUS.update({"running": True, "processed": 0, "total": 0, "saved": 0, "last_error": None})
     try:
-        ydl_opts = _build_ydl_opts(extract_flat=True, playlist_end=max_tracks)
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            playlist_info = ydl.extract_info(playlist_url, download=False)
-            entries = playlist_info.get("entries") or []
-            if not entries and playlist_info.get("id"):
-                entries = [playlist_info]
+        clean_url, playlist_id = _normalize_playlist_url(playlist_url)
+        entries = []
+
+        if playlist_id:
+            try:
+                entries = _fetch_entries_from_playlist_feed(playlist_id, max_tracks)
+            except Exception as feed_err:
+                print(f"[SDB INDEXER] Feed XML no disponible ({feed_err}), usando yt-dlp...", flush=True)
+
+        if not entries:
+            ydl_opts = _build_ydl_opts(extract_flat=True, playlist_end=max_tracks)
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                playlist_info = ydl.extract_info(clean_url, download=False)
+                if not playlist_info:
+                    INDEXER_STATUS["last_error"] = "YouTube no devolvió datos (verifica que la playlist sea Pública)."
+                    return
+                entries = [e for e in (playlist_info.get("entries") or []) if e]
+                if not entries and playlist_info.get("id"):
+                    entries = [playlist_info]
 
         INDEXER_STATUS["total"] = len(entries)
         if not entries:
