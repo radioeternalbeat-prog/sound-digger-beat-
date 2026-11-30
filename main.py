@@ -1,14 +1,14 @@
 import os
 import tempfile
-from typing import Optional
+from typing import Literal, Optional
 import librosa
 import yt_dlp
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from pgvector.psycopg2 import register_vector
-from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File
+from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from audio_analyzer import download_and_analyze_youtube, extract_features_from_array, _build_ydl_opts
 
@@ -16,9 +16,17 @@ load_dotenv()
 
 app = FastAPI(title="SOUND DIGGER BEAT // SDB Audio Telemetry API")
 
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "100")) * 1024 * 1024
+DEFAULT_ALLOWED_ORIGINS = "https://gregarious-sherbet-9eee0d.netlify.app,http://localhost:3000,http://localhost:5173"
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", DEFAULT_ALLOWED_ORIGINS).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -26,7 +34,34 @@ app.add_middleware(
 
 @app.get("/")
 def healthcheck():
-    return {"status": "online", "service": "SOUND DIGGER BEAT // SDB Audio Telemetry API"}
+    return {
+        "status": "ok",
+        "service": "SOUND DIGGER BEAT // SDB Audio Telemetry API",
+        "version": "1.0.0",
+    }
+
+
+@app.get("/api/health")
+def api_healthcheck():
+    return healthcheck()
+
+
+def _safe_upload_filename(filename: str | None, fallback: str) -> str:
+    """Evita rutas enviadas por el cliente al crear archivos temporales."""
+    name = os.path.basename(filename or "").strip()
+    return name or fallback
+
+
+async def _read_upload_with_limit(file: UploadFile) -> bytes:
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"El archivo supera el límite de {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.",
+        )
+    if not content:
+        raise HTTPException(status_code=400, detail="El archivo está vacío.")
+    return content
 
 
 def get_db():
@@ -63,20 +98,20 @@ def get_compatible_camelot_keys(key: str) -> list[str]:
 
 class SearchRequest(BaseModel):
     youtube_url: str
-    limit: int = 24
-    bpm_tolerance: Optional[float] = None
+    limit: int = Field(default=24, ge=1, le=100)
+    bpm_tolerance: Optional[float] = Field(default=None, ge=0, le=50)
     match_key: bool = False
 
 
 class LibraryAction(BaseModel):
     track_id: str
-    list_type: str
+    list_type: Literal["collection", "dig_later", "history"]
     notes: Optional[str] = None
 
 
 class BatchIndexRequest(BaseModel):
     playlist_url: str
-    max_tracks: int = 30
+    max_tracks: int = Field(default=30, ge=1, le=100)
 
 
 def run_background_indexing(playlist_url: str, max_tracks: int):
@@ -205,16 +240,17 @@ def dig_similar_tracks(req: SearchRequest):
 @app.post("/api/dig-audio")
 async def dig_from_uploaded_audio(
     file: UploadFile = File(...),
-    bpm_tolerance: Optional[float] = 5.0,
+    bpm_tolerance: Optional[float] = Query(default=5.0, ge=0, le=50),
     match_key: bool = False,
-    limit: int = 24
+    limit: int = Query(default=24, ge=1, le=100),
 ):
     conn = get_db()
     cur = conn.cursor()
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
-            temp_path = os.path.join(tmpdir, file.filename or "sample.wav")
-            content = await file.read()
+            safe_name = _safe_upload_filename(file.filename, "sample.wav")
+            temp_path = os.path.join(tmpdir, safe_name)
+            content = await _read_upload_with_limit(file)
             with open(temp_path, "wb") as f:
                 f.write(content)
 
@@ -391,15 +427,16 @@ def analyze_dj_set(youtube_url: str, segment_sec: int = 180, max_segments: int =
 @app.post("/api/analyze-set-file")
 async def analyze_dj_set_file(
     file: UploadFile = File(...),
-    segment_sec: int = 180,
-    max_segments: int = 12
+    segment_sec: int = Query(default=180, ge=30, le=1800),
+    max_segments: int = Query(default=12, ge=1, le=40),
 ):
     conn = get_db()
     cur = conn.cursor()
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
-            temp_path = os.path.join(tmpdir, file.filename or "dj_set.mp3")
-            content = await file.read()
+            safe_name = _safe_upload_filename(file.filename, "dj_set.mp3")
+            temp_path = os.path.join(tmpdir, safe_name)
+            content = await _read_upload_with_limit(file)
             with open(temp_path, "wb") as f:
                 f.write(content)
 
