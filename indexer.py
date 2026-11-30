@@ -69,7 +69,7 @@ def _normalize_playlist_url(url: str) -> tuple[str, str | None]:
     return url.strip(), None
 
 
-def _build_playlist_ydl_opts(max_tracks: int) -> tuple[dict, str | None]:
+def _build_playlist_ydl_opts(max_tracks: int, use_cookies: bool = True) -> tuple[dict, str | None]:
     """Configura yt-dlp para listar hasta 100 entradas usando cookies si existen."""
     max_tracks = max(1, min(int(max_tracks), 100))
     opts = _build_ydl_opts(extract_flat=True, playlist_end=max_tracks)
@@ -80,7 +80,7 @@ def _build_playlist_ydl_opts(max_tracks: int) -> tuple[dict, str | None]:
     })
 
     cookie_path = None
-    cookies_b64 = os.getenv("YOUTUBE_COOKIES_B64", "").strip()
+    cookies_b64 = os.getenv("YOUTUBE_COOKIES_B64", "").strip() if use_cookies else ""
     if cookies_b64:
         try:
             cookie_bytes = base64.b64decode(cookies_b64, validate=True)
@@ -110,6 +110,65 @@ def _build_playlist_ydl_opts(max_tracks: int) -> tuple[dict, str | None]:
     return opts, cookie_path
 
 
+def _entries_from_ytdlp_info(info: dict | None) -> list[dict]:
+    """Normaliza la respuesta de yt-dlp para playlists y videos individuales."""
+    if not info:
+        return []
+
+    entries = [entry for entry in (info.get("entries") or []) if entry and entry.get("id")]
+    if entries:
+        return entries
+
+    video_id = info.get("id")
+    if video_id:
+        return [{
+            "id": video_id,
+            "title": info.get("title") or video_id,
+        }]
+    return []
+
+
+def _extract_entries_with_fallbacks(url: str, max_tracks: int, playlist_id: str | None) -> list[dict]:
+    """Prueba yt-dlp con cookies, luego sin cookies y finalmente Atom para playlists."""
+    entries = []
+    has_cookies = bool(os.getenv("YOUTUBE_COOKIES_B64", "").strip())
+    attempts = [True, False] if has_cookies else [False]
+
+    for use_cookies in attempts:
+        cookie_path = None
+        try:
+            ydl_opts, cookie_path = _build_playlist_ydl_opts(max_tracks, use_cookies=use_cookies)
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            entries = _entries_from_ytdlp_info(info)
+            if entries:
+                print(
+                    f"[SDB INDEXER] yt-dlp encontró {len(entries)} entradas "
+                    f"({'con cookies' if use_cookies else 'sin cookies'}).",
+                    flush=True,
+                )
+                return entries[:max_tracks]
+        except Exception as err:
+            mode = "con cookies" if use_cookies else "sin cookies"
+            print(f"[SDB INDEXER] yt-dlp falló {mode}: {err}", flush=True)
+        finally:
+            if cookie_path:
+                try:
+                    os.unlink(cookie_path)
+                except OSError:
+                    pass
+
+    if playlist_id:
+        try:
+            entries = _fetch_entries_from_playlist_feed(playlist_id, max_tracks)
+            if entries:
+                print(f"[SDB INDEXER] Feed Atom encontró {len(entries)} entradas.", flush=True)
+        except Exception as err:
+            print(f"[SDB INDEXER] Feed Atom falló: {err}", flush=True)
+
+    return entries[:max_tracks]
+
+
 def index_playlist_or_channel(playlist_url: str, max_tracks: int = 30):
     max_tracks = max(1, min(int(max_tracks), 100))
     if INDEXER_STATUS["running"]:
@@ -120,37 +179,11 @@ def index_playlist_or_channel(playlist_url: str, max_tracks: int = 30):
     INDEXER_STATUS.update({"running": True, "processed": 0, "total": 0, "saved": 0, "last_error": None})
     try:
         clean_url, playlist_id = _normalize_playlist_url(playlist_url)
-        entries = []
-
-        # yt-dlp es el método principal: el feed Atom suele devolver solo una página.
-        cookie_path = None
-        try:
-            ydl_opts, cookie_path = _build_playlist_ydl_opts(max_tracks)
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                playlist_info = ydl.extract_info(clean_url, download=False)
-            if playlist_info:
-                entries = [e for e in (playlist_info.get("entries") or []) if e]
-                if not entries and playlist_info.get("id"):
-                    entries = [playlist_info]
-        except Exception as ytdlp_err:
-            print(f"[SDB INDEXER] yt-dlp no pudo listar la URL ({ytdlp_err}), usando feed Atom...", flush=True)
-        finally:
-            if cookie_path:
-                try:
-                    os.unlink(cookie_path)
-                except OSError:
-                    pass
-
-        # Respaldo para playlists públicas cuando YouTube bloquea la extracción.
-        if not entries and playlist_id:
-            try:
-                entries = _fetch_entries_from_playlist_feed(playlist_id, max_tracks)
-            except Exception as feed_err:
-                print(f"[SDB INDEXER] Feed Atom no disponible ({feed_err}).", flush=True)
-
-        entries = entries[:max_tracks]
+        entries = _extract_entries_with_fallbacks(clean_url, max_tracks, playlist_id)
         if not entries:
-            INDEXER_STATUS["last_error"] = "YouTube no devolvió datos (verifica que la playlist sea Pública)."
+            INDEXER_STATUS["last_error"] = (
+                "YouTube no devolvió datos. Verifica la URL, privacidad, cookies o bloqueo temporal."
+            )
             return
 
         INDEXER_STATUS["total"] = len(entries)
