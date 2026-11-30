@@ -10,19 +10,74 @@ from transformers import ClapModel, ClapProcessor
 MODEL_NAME = "laion/clap-htsat-unfused"
 _processor = None
 _model = None
+_clap_disabled = False
+
+
+def _has_enough_ram_for_clap() -> bool:
+    """Verifica si el contenedor tiene >= 1.8 GB de RAM libre o si se forzó modo ligero."""
+    if os.getenv("USE_LIGHT_EMBEDDER", "").lower() in ("1", "true", "yes"):
+        return False
+    try:
+        for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+            if os.path.exists(path):
+                val = open(path).read().strip()
+                if val.isdigit():
+                    limit_gb = int(val) / (1024 ** 3)
+                    if limit_gb < 1.8:
+                        return False
+    except Exception:
+        pass
+    return True
 
 
 def get_clap_model():
-    """Carga el modelo LAION-CLAP bajo demanda para evitar picos de RAM al iniciar el servidor."""
-    global _processor, _model
+    """Carga el modelo LAION-CLAP solo si hay RAM suficiente; si no, activa el motor espectral ligero."""
+    global _processor, _model, _clap_disabled
+    if _clap_disabled:
+        return None, None
+    if not _has_enough_ram_for_clap():
+        _clap_disabled = True
+        return None, None
     if _processor is None or _model is None:
-        _processor = ClapProcessor.from_pretrained(MODEL_NAME)
-        _model = ClapModel.from_pretrained(MODEL_NAME, low_cpu_mem_usage=True)
-        _model.eval()
+        try:
+            _processor = ClapProcessor.from_pretrained(MODEL_NAME)
+            _model = ClapModel.from_pretrained(MODEL_NAME, low_cpu_mem_usage=True)
+            _model.eval()
+        except Exception:
+            _clap_disabled = True
+            return None, None
     return _processor, _model
 
 
-# Mapeo de tonalidad a rueda Camelot para mezclas armónicas DJ
+def _extract_spectral_512_embedding(y: np.ndarray, sr: int) -> list[float]:
+    """
+    Huella acústica determinista de 512 dimensiones (timbre, groove percussivo, brillo, armonía)
+    usando Mel-Spectrogram + MFCC + Spectral Contrast + Chroma, consumiendo <150 MB RAM.
+    """
+    mel = librosa.feature.melspectrogram(y=y, sr=sr, n_mels=128)
+    mel_db = librosa.power_to_db(mel, ref=np.max)
+    mel_mean = np.mean(mel_db, axis=1)   # 128
+    mel_std = np.std(mel_db, axis=1)     # 128
+
+    mfcc = librosa.feature.mfcc(S=mel_db, n_mfcc=64)
+    mfcc_mean = np.mean(mfcc, axis=1)    # 64
+    mfcc_delta = np.mean(librosa.feature.delta(mfcc), axis=1)  # 64
+
+    contrast = librosa.feature.spectral_contrast(y=y, sr=sr, n_bands=6)  # 7 bands
+    contrast_stats = np.concatenate([np.mean(contrast, axis=1), np.std(contrast, axis=1)])  # 14
+
+    chroma = librosa.feature.chroma_cqt(y=y, sr=sr)  # 12
+    chroma_stats = np.concatenate([np.mean(chroma, axis=1), np.std(chroma, axis=1)])  # 24
+
+    mel_p90 = np.percentile(mel_db, 90, axis=1)[:90]  # 90 -> Total = 512
+
+    vec = np.concatenate([mel_mean, mel_std, mfcc_mean, mfcc_delta, contrast_stats, chroma_stats, mel_p90]).astype(np.float32)
+    norm = np.linalg.norm(vec)
+    if norm > 0:
+        vec = vec / norm
+    return vec.tolist()
+
+
 CAMELOT_MAP = {
     ('C', 'major'): '8B',  ('A', 'minor'): '8A',
     ('G', 'major'): '9B',  ('E', 'minor'): '9A',
@@ -53,31 +108,31 @@ def estimate_camelot_key(y: np.ndarray, sr: int) -> str:
 
 
 def extract_features_from_array(y: np.ndarray, sr: int) -> dict:
-    # 1. Cálculo y normalización de BPM para música electrónica
     tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
     bpm = float(np.atleast_1d(tempo)[0])
-    if bpm < 85:
+    if bpm <= 0:
+        bpm = 125.0
+    elif bpm < 85:
         bpm *= 2
     elif bpm > 165:
         bpm /= 2
 
-    # 2. Clave Camelot y Energía RMS
     camelot_key = estimate_camelot_key(y, sr)
     rms = float(np.mean(librosa.feature.rms(y=y)))
     energy = min(round(rms * 5.0, 3), 1.0)
 
-    # 3. Embedding acústico CLAP (requiere 48kHz)
     processor, model = get_clap_model()
-    y_48k = librosa.resample(y, orig_sr=sr, target_sr=48000) if sr != 48000 else y
-    inputs = processor(audios=y_48k, sampling_rate=48000, return_tensors="pt")
-    with torch.no_grad():
-        audio_embed = model.get_audio_features(**inputs)
-        audio_embed = audio_embed / audio_embed.norm(p=2, dim=-1, keepdim=True)
+    if processor is not None and model is not None:
+        y_48k = librosa.resample(y, orig_sr=sr, target_sr=48000) if sr != 48000 else y
+        inputs = processor(audios=y_48k, sampling_rate=48000, return_tensors="pt")
+        with torch.no_grad():
+            audio_embed = model.get_audio_features(**inputs)
+            audio_embed = audio_embed / audio_embed.norm(p=2, dim=-1, keepdim=True)
+        vector = audio_embed.squeeze().cpu().numpy().tolist()
+        del y_48k, inputs, audio_embed
+    else:
+        vector = _extract_spectral_512_embedding(y, sr)
 
-    vector = audio_embed.squeeze().cpu().numpy().tolist()
-
-    # Liberar tensores y arrays temporales de memoria
-    del y_48k, inputs, audio_embed
     gc.collect()
 
     return {
@@ -88,25 +143,42 @@ def extract_features_from_array(y: np.ndarray, sr: int) -> dict:
     }
 
 
+def _build_ydl_opts(out_template: str | None = None, extract_flat: bool = False, playlist_end: int | None = None) -> dict:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "geo_bypass": True,
+        "nocheckcertificate": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "web_creator", "ios"],
+            }
+        },
+        "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        },
+    }
+    if extract_flat:
+        opts["extract_flat"] = True
+        if playlist_end:
+            opts["playlistend"] = playlist_end
+    else:
+        opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+        opts["noplaylist"] = True
+        if out_template:
+            opts["outtmpl"] = out_template
+        opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "wav",
+            "preferredquality": "128",
+        }]
+    return opts
+
+
 def download_and_analyze_youtube(url: str, sample_offset: int = 45, sample_duration: int = 45) -> dict:
-    """
-    Descarga audio temporalmente (soporta URLs directas o consultas 'ytsearch1:...'),
-    extrae la huella matemática del sonido y borra el archivo al instante.
-    """
     with tempfile.TemporaryDirectory() as tmpdir:
         out_template = os.path.join(tmpdir, "%(id)s.%(ext)s")
-        ydl_opts = {
-            "format": "bestaudio/best",
-            "outtmpl": out_template,
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "wav",
-                "preferredquality": "128",
-            }],
-        }
+        ydl_opts = _build_ydl_opts(out_template=out_template)
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -115,6 +187,12 @@ def download_and_analyze_youtube(url: str, sample_offset: int = 45, sample_durat
 
             video_id = info["id"]
             wav_path = os.path.join(tmpdir, f"{video_id}.wav")
+
+            if not os.path.exists(wav_path):
+                files = [f for f in os.listdir(tmpdir) if f.endswith(".wav")]
+                if not files:
+                    raise RuntimeError("No se pudo extraer el flujo de audio WAV desde YouTube.")
+                wav_path = os.path.join(tmpdir, files[0])
 
             duration = int(info.get("duration") or 0)
             offset = sample_offset if duration > (sample_offset + sample_duration) else 0
