@@ -139,7 +139,12 @@ def extract_features_from_array(y: np.ndarray, sr: int) -> dict:
     }
 
 
-def _build_ydl_opts(out_template: str | None = None, extract_flat: bool = False, playlist_end: int | None = None) -> dict:
+def _build_ydl_opts(
+    out_template: str | None = None,
+    extract_flat: bool = False,
+    playlist_end: int | None = None,
+    use_cookies: bool = True
+) -> dict:
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -154,7 +159,7 @@ def _build_ydl_opts(out_template: str | None = None, extract_flat: bool = False,
     else:
         opts["format"] = "bestaudio*/best"
         opts["noplaylist"] = True
-        cookies_b64 = os.getenv("YOUTUBE_COOKIES_B64", "").strip()
+        cookies_b64 = os.getenv("YOUTUBE_COOKIES_B64", "").strip() if use_cookies else ""
         if cookies_b64:
             import base64
             cookie_path = "/tmp/yt_cookies.txt"
@@ -163,7 +168,7 @@ def _build_ydl_opts(out_template: str | None = None, extract_flat: bool = False,
             opts["cookiefile"] = cookie_path
             opts["extractor_args"] = {
                 "youtube": {
-                    "player_client": ["mweb", "tv_embedded", "web"],
+                    "player_client": ["tv_embedded", "mweb", "android_vr", "web"],
                 }
             }
         else:
@@ -185,35 +190,48 @@ def _build_ydl_opts(out_template: str | None = None, extract_flat: bool = False,
 def download_and_analyze_youtube(url: str, sample_offset: int = 45, sample_duration: int = 45) -> dict:
     with tempfile.TemporaryDirectory() as tmpdir:
         out_template = os.path.join(tmpdir, "%(id)s.%(ext)s")
-        ydl_opts = _build_ydl_opts(out_template=out_template)
+        info = None
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
+        # 1. Intentar con cookies (si existen) y fallback automático a clientes sin cookies si caducaron
+        for attempt_cookies in ([True, False] if os.getenv("YOUTUBE_COOKIES_B64", "").strip() else [False]):
+            try:
+                ydl_opts = _build_ydl_opts(out_template=out_template, use_cookies=attempt_cookies)
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                if info:
+                    break
+            except Exception:
+                if not attempt_cookies:
+                    raise
 
-            video_id = info["id"]
-            wav_path = os.path.join(tmpdir, f"{video_id}.wav")
+        if not info:
+            raise RuntimeError("No se pudo obtener información del audio en YouTube.")
 
-            if not os.path.exists(wav_path):
-                files = [f for f in os.listdir(tmpdir) if f.endswith(".wav")]
-                if not files:
-                    raise RuntimeError("No se pudo extraer el flujo de audio WAV desde YouTube.")
-                wav_path = os.path.join(tmpdir, files[0])
+        if "entries" in info and info["entries"]:
+            info = info["entries"][0]
 
-            duration = int(info.get("duration") or 0)
-            offset = sample_offset if duration > (sample_offset + sample_duration) else 0
+        video_id = info["id"]
+        wav_path = os.path.join(tmpdir, f"{video_id}.wav")
 
-            y, sr = librosa.load(wav_path, sr=22050, offset=offset, duration=sample_duration, mono=True)
-            features = extract_features_from_array(y, sr)
-            del y
-            gc.collect()
+        if not os.path.exists(wav_path):
+            files = [f for f in os.listdir(tmpdir) if f.endswith(".wav")]
+            if not files:
+                raise RuntimeError("No se pudo extraer el flujo de audio WAV desde YouTube.")
+            wav_path = os.path.join(tmpdir, files[0])
 
-            return {
-                "youtube_id": video_id,
-                "title": info.get("title", "Sin título"),
-                "channel_name": info.get("uploader", "Desconocido"),
-                "duration_sec": duration,
-                "thumbnail_url": info.get("thumbnail") or f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
-                **features,
-            }
+        duration = int(info.get("duration") or 0)
+        offset = sample_offset if duration > (sample_offset + sample_duration) else 0
+
+        y, sr = librosa.load(wav_path, sr=22050, offset=offset, duration=sample_duration, mono=True)
+        features = extract_features_from_array(y, sr)
+        del y
+        gc.collect()
+
+        return {
+            "youtube_id": video_id,
+            "title": info.get("title", "Sin título"),
+            "channel_name": info.get("uploader", "Desconocido"),
+            "duration_sec": duration,
+            "thumbnail_url": info.get("thumbnail") or f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
+            **features,
+        }
