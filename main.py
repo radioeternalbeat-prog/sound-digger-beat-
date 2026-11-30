@@ -388,6 +388,73 @@ def analyze_dj_set(youtube_url: str, segment_sec: int = 180, max_segments: int =
         conn.close()
 
 
+@app.post("/api/analyze-set-file")
+async def analyze_dj_set_file(
+    file: UploadFile = File(...),
+    segment_sec: int = 180,
+    max_segments: int = 12
+):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_path = os.path.join(tmpdir, file.filename or "dj_set.mp3")
+            content = await file.read()
+            with open(temp_path, "wb") as f:
+                f.write(content)
+
+            duration = int(librosa.get_duration(path=temp_path))
+            effective_step = max(
+                segment_sec,
+                (duration // max_segments) if duration > (segment_sec * max_segments) else segment_sec
+            )
+
+            segments_output = []
+            for start in range(0, duration, effective_step):
+                if len(segments_output) >= max_segments:
+                    break
+                end = min(start + effective_step, duration)
+                if (end - start) < 20:
+                    break
+
+                mid_offset = start + ((end - start) // 4)
+                y, sr = librosa.load(temp_path, sr=22050, offset=mid_offset, duration=35, mono=True)
+                feats = extract_features_from_array(y, sr)
+                del y
+
+                cur.execute(
+                    """
+                    SELECT id, youtube_id, title, channel_name, bpm, musical_key, thumbnail_url,
+                           ROUND((1 - (embedding <=> %s::vector))::numeric * 100, 1) AS similarity_pct
+                    FROM tracks
+                    ORDER BY embedding <=> %s::vector
+                    LIMIT 3
+                    """,
+                    (feats["embedding"], feats["embedding"]),
+                )
+                matches = cur.fetchall()
+
+                segments_output.append({
+                    "start_sec": start,
+                    "end_sec": end,
+                    "bpm": feats["bpm"],
+                    "musical_key": feats["musical_key"],
+                    "top_matches": matches,
+                })
+
+            return {
+                "set_id": "local-set",
+                "youtube_id": "",
+                "title": f"Local DJ Set: {file.filename}",
+                "segments": segments_output,
+            }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+
 @app.post("/api/library")
 def save_to_library(action: LibraryAction):
     conn = get_db()
