@@ -163,7 +163,7 @@ def _build_ydl_opts(out_template: str | None = None, extract_flat: bool = False,
             opts["cookiefile"] = cookie_path
             opts["extractor_args"] = {
                 "youtube": {
-                    "player_client": ["web", "mweb"],
+                    "player_client": ["mweb", "tv_embedded", "web"],
                 }
             }
         else:
