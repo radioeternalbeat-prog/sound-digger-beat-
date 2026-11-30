@@ -152,7 +152,7 @@ def _build_ydl_opts(out_template: str | None = None, extract_flat: bool = False,
         if playlist_end:
             opts["playlistend"] = playlist_end
     else:
-        opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+        opts["format"] = "bestaudio*/best"
         opts["noplaylist"] = True
         cookies_b64 = os.getenv("YOUTUBE_COOKIES_B64", "").strip()
         if cookies_b64:
