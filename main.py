@@ -498,40 +498,18 @@ def save_to_library(action: LibraryAction, current_user: dict = Depends(get_curr
     conn = get_db()
     cur = conn.cursor()
     try:
-        # La restricción global antigua se conserva temporalmente. Bloqueamos
-        # la fila para impedir que un usuario modifique la biblioteca de otro.
+        # 002_library_per_user.sql crea esta clave compuesta. La identidad
+        # procede exclusivamente del Bearer JWT verificado.
         cur.execute(
             """
-            SELECT id, user_id
-            FROM user_library
-            WHERE track_id = %s AND list_type = %s
-            FOR UPDATE
+            INSERT INTO user_library (track_id, list_type, notes, user_id)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (user_id, track_id, list_type)
+            DO UPDATE SET notes = EXCLUDED.notes
+            RETURNING id
             """,
-            (action.track_id, action.list_type),
+            (action.track_id, action.list_type, action.notes, current_user["id"]),
         )
-        existing = cur.fetchone()
-        if existing:
-            owner_id = existing["user_id"]
-            if owner_id is None:
-                raise HTTPException(
-                    status_code=409,
-                    detail="La fila histórica de biblioteca aún no tiene propietario.",
-                )
-            if str(owner_id) != current_user["id"]:
-                raise HTTPException(status_code=409, detail="El track ya pertenece a otro usuario.")
-            cur.execute(
-                "UPDATE user_library SET notes = %s WHERE id = %s",
-                (action.notes, existing["id"]),
-            )
-        else:
-            cur.execute(
-                """
-                INSERT INTO user_library (track_id, list_type, notes, user_id)
-                VALUES (%s, %s, %s, %s)
-                RETURNING id
-                """,
-                (action.track_id, action.list_type, action.notes, current_user["id"]),
-            )
         conn.commit()
         return {"status": "saved"}
     except HTTPException:
