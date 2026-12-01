@@ -6,11 +6,12 @@ import yt_dlp
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from pgvector.psycopg2 import register_vector
-from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Query
+from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Query, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from audio_analyzer import download_and_analyze_youtube, extract_features_from_array, _build_ydl_opts
+from auth import get_current_user
 
 load_dotenv()
 
@@ -493,40 +494,77 @@ async def analyze_dj_set_file(
 
 
 @app.post("/api/library")
-def save_to_library(action: LibraryAction):
+def save_to_library(action: LibraryAction, current_user: dict = Depends(get_current_user)):
     conn = get_db()
     cur = conn.cursor()
-    cur.execute(
-        """
-        INSERT INTO user_library (track_id, list_type, notes)
-        VALUES (%s, %s, %s)
-        ON CONFLICT (track_id, list_type) DO UPDATE SET notes = EXCLUDED.notes
-        RETURNING id
-        """,
-        (action.track_id, action.list_type, action.notes),
-    )
-    conn.commit()
-    cur.close()
-    conn.close()
-    return {"status": "saved"}
+    try:
+        # La restricción global antigua se conserva temporalmente. Bloqueamos
+        # la fila para impedir que un usuario modifique la biblioteca de otro.
+        cur.execute(
+            """
+            SELECT id, user_id
+            FROM user_library
+            WHERE track_id = %s AND list_type = %s
+            FOR UPDATE
+            """,
+            (action.track_id, action.list_type),
+        )
+        existing = cur.fetchone()
+        if existing:
+            owner_id = existing["user_id"]
+            if owner_id is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="La fila histórica de biblioteca aún no tiene propietario.",
+                )
+            if str(owner_id) != current_user["id"]:
+                raise HTTPException(status_code=409, detail="El track ya pertenece a otro usuario.")
+            cur.execute(
+                "UPDATE user_library SET notes = %s WHERE id = %s",
+                (action.notes, existing["id"]),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO user_library (track_id, list_type, notes, user_id)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id
+                """,
+                (action.track_id, action.list_type, action.notes, current_user["id"]),
+            )
+        conn.commit()
+        return {"status": "saved"}
+    except HTTPException:
+        conn.rollback()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail="No se pudo guardar el track.") from exc
+    finally:
+        cur.close()
+        conn.close()
 
 
 @app.get("/api/library/{list_type}")
-def get_library(list_type: str):
+def get_library(
+    list_type: Literal["collection", "dig_later", "history"],
+    current_user: dict = Depends(get_current_user),
+):
     conn = get_db()
     cur = conn.cursor()
-    cur.execute(
-        """
-        SELECT t.id, t.youtube_id, t.title, t.channel_name, t.bpm,
-               t.musical_key, t.thumbnail_url, ul.notes, ul.created_at
-        FROM user_library ul
-        JOIN tracks t ON t.id = ul.track_id
-        WHERE ul.list_type = %s
-        ORDER BY ul.created_at DESC
-        """,
-        (list_type,),
-    )
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
-    return rows
+    try:
+        cur.execute(
+            """
+            SELECT t.id, t.youtube_id, t.title, t.channel_name, t.bpm,
+                   t.musical_key, t.thumbnail_url, ul.notes, ul.created_at
+            FROM user_library ul
+            JOIN tracks t ON t.id = ul.track_id
+            WHERE ul.list_type = %s AND ul.user_id = %s
+            ORDER BY ul.created_at DESC
+            """,
+            (list_type, current_user["id"]),
+        )
+        return cur.fetchall()
+    finally:
+        cur.close()
+        conn.close()
